@@ -567,7 +567,7 @@ export default function App() {
 
   if (loading) {
     return <main className="loading-screen" aria-live="polite">
-      <img src="/logo.svg" alt="" className="loading-logo" />
+      <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" className="loading-logo" />
       <span className="spinner" />
       <p>جارٍ تجهيز WE Gaming…</p>
     </main>
@@ -577,7 +577,7 @@ export default function App() {
     return (
       <main className="login-screen">
         <section className="login-card">
-          <img src="/logo.svg" className="brand-logo login-logo" alt="شعار WE Gaming" />
+          <img src={`${import.meta.env.BASE_URL}logo.svg`} className="brand-logo login-logo" alt="شعار WE Gaming" />
           <p className="eyebrow">إدارة مراكز الألعاب</p>
           <h1>WE Gaming</h1>
           <p className="muted login-copy">اربط جهازك بكود الفرع للبدء. يمكنك فتح التطبيق دون إنترنت بعد الربط.</p>
@@ -610,7 +610,7 @@ export default function App() {
     <main className="app-shell">
       <header className="topbar">
         <div className="brand-lockup">
-          <img src="/logo.svg" className="brand-logo" alt="" />
+          <img src={`${import.meta.env.BASE_URL}logo.svg`} className="brand-logo" alt="" />
           <div>
             <strong>WE Gaming</strong>
             <span>{branchLabel(identity)}</span>
