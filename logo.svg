@@ -1,14 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
-  <title id="title">WE Gaming — يد تمسك بذراع ألعاب</title>
-  <rect width="256" height="256" rx="56" fill="#070c1c"/>
-  <path d="M37 226c12-29 26-51 49-70l18-15 28 31-23 27c-12 15-21 31-27 49H47z" fill="#e9aa8d"/>
-  <path d="M219 226c-12-29-26-51-49-70l-18-15-28 31 23 27c12 15 21 31 27 49h35z" fill="#f2bc9e"/>
-  <path d="M75 88c4-17 13-27 27-27h52c14 0 23 10 27 27l14 53c4 15-6 28-20 27l-28-16h-38l-28 16c-14 1-24-12-20-27z" fill="#22d3ee"/>
-  <path d="M91 111h28v12H91zM99 103v28H87v-28z" fill="#04060e"/>
-  <circle cx="163" cy="108" r="7" fill="#04060e"/>
-  <circle cx="179" cy="123" r="7" fill="#3b82f6"/>
-  <circle cx="147" cy="123" r="7" fill="#3b82f6"/>
-  <circle cx="163" cy="138" r="7" fill="#04060e"/>
-  <path d="M85 148c9-8 17-11 24-9l16 7c5 2 7 8 4 12-3 4-8 5-13 3l-15-5-13 11c-8 7-17 6-21 0-3-5-1-12 5-16z" fill="#f2bc9e"/>
-  <path d="M171 148c-9-8-17-11-24-9l-16 7c-5 2-7 8-4 12 3 4 8 5 13 3l15-5 13 11c8 7 17 6 21 0 3-5 1-12-5-16z" fill="#e9aa8d"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="WE Gaming">
+<title>WE Gaming</title>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0A1C44"/><stop offset=".5" stop-color="#061129"/><stop offset="1" stop-color="#030A1A"/></linearGradient>
+<filter id="g1" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="13"/></filter>
+<filter id="g2" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="10"/></filter>
+<filter id="g4" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="9"/></filter>
+<filter id="g3" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="5"/></filter>
+<path id="c" d="M 250 330 C 218 390 176 450 156 500 C 136 550 121 592 121 640 C 121 708 150 746 196 746 C 238 746 272 706 296 664 C 318 632 344 620 372 620 L 652 620 C 680 620 706 632 728 664 C 752 706 786 746 828 746 C 874 746 903 708 903 640 C 903 592 888 550 868 500 C 848 450 806 390 774 330 C 780 292 762 262 736 262 L 652 262 C 626 262 616 284 614 306 L 410 306 C 408 284 398 262 372 262 L 288 262 C 262 262 244 292 250 330 Z"/>
+<clipPath id="k"><rect width="1024" height="1024" rx="190"/></clipPath>
+</defs>
+<rect width="1024" height="1024" rx="190" fill="url(#bg)"/>
+<g clip-path="url(#k)">
+<rect x="25" y="25" width="974" height="974" rx="168" fill="none" stroke="#2E7BFF" stroke-width="30" filter="url(#g1)" opacity=".2"/>
+<rect x="25" y="25" width="974" height="974" rx="168" fill="none" stroke="#3C86FF" stroke-width="6" filter="url(#g2)" opacity=".85"/>
+<rect x="25" y="25" width="974" height="974" rx="168" fill="none" stroke="#7FB6FF" stroke-width="4.5"/>
+<use href="#c" fill="none" stroke="#3F8EF0" stroke-width="26" filter="url(#g4)" opacity=".8"/>
+</g>
+<use href="#c" fill="#0A1B3A" stroke="#5AA9F5" stroke-width="18"/>
+<g filter="url(#g3)" opacity=".45" fill="#DCE9FF"><path d="M 280 399 H 312 V 432 H 346 V 463 H 312 V 497 H 280 V 463 H 246 V 432 H 280 Z" stroke="#DCE9FF" stroke-width="24" stroke-linejoin="round"/><circle cx="728" cy="396" r="21"/><circle cx="676" cy="444" r="21"/><circle cx="776" cy="444" r="21"/><circle cx="728" cy="496" r="21"/></g>
+<g fill="#F2F7FF"><path d="M 280 399 H 312 V 432 H 346 V 463 H 312 V 497 H 280 V 463 H 246 V 432 H 280 Z" stroke="#F2F7FF" stroke-width="24" stroke-linejoin="round"/><circle cx="728" cy="396" r="21"/><circle cx="676" cy="444" r="21"/><circle cx="776" cy="444" r="21"/><circle cx="728" cy="496" r="21"/></g>
+<g fill="none" stroke="#4FA5F0" stroke-width="17"><circle cx="392" cy="556" r="57"/><circle cx="630" cy="556" r="57"/></g>
+<g fill="#4FA5F0"><rect x="473" y="546" width="28" height="17" rx="8"/><rect x="522" y="546" width="28" height="17" rx="8"/></g>
+<g fill="none" stroke="#4EF0F3" stroke-width="21" stroke-linejoin="miter"><path d="M 415 398 L 441 486 L 469 412 L 497 486 L 523 398"/><path d="M 553 398 L 553 486 M 553 398 L 607 398 M 553 442 L 594 442 M 553 486 L 607 486"/></g>
 </svg>
