@@ -1,0 +1,1374 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import {
+  ArrowDownLeft, ArrowUpRight, Bell, Boxes, Check, CircleDollarSign, Clock3,
+  Gamepad2, Home, Minus, Package, Plus, RefreshCw, Settings2, ShieldCheck,
+  Smartphone, Wifi, WifiOff, X,
+} from 'lucide-react'
+import { activateDevice, explainCloudError, supabaseReady } from './supabase'
+import {
+  enqueueOperation, getIdentity, getLocalEvents, getMeta, getMirrorRows,
+  getQueuedOperations, openLocalDatabase, saveSyncMetrics, updateQueuedOperation,
+} from './localDb'
+import { createOperation, offsetIso, rowChange, temporaryId } from './operationFactory'
+import { buildFinancialOperation, rebuildFinancialOperation } from './financialOps'
+import { deviceTabItemSnapshot, deviceTabSnapshot, productQuantitySnapshot, sessionSnapshot } from './snapshotFactory'
+import { readSyncSummary, runSync, testConnection } from './syncEngine'
+import type { Entity, Identity, LocalEvent, MirrorRow, QueuedOperation, SyncSummary } from './types'
+
+type Tab = 'home' | 'sessions' | 'orders' | 'inventory' | 'reports' | 'settings'
+type Dialog = 'session' | 'order' | 'payment' | 'expense' | 'queue' | null
+type ViewData = {
+  rows: MirrorRow[]
+  events: LocalEvent[]
+  queued: QueuedOperation[]
+}
+
+const TABS: { id: Tab; label: string; icon: typeof Home }[] = [
+  { id: 'home', label: 'الرئيسية', icon: Home },
+  { id: 'sessions', label: 'الجلسات', icon: Gamepad2 },
+  { id: 'orders', label: 'الطلبات', icon: Package },
+  { id: 'inventory', label: 'المخزون', icon: Boxes },
+  { id: 'reports', label: 'التقارير', icon: ArrowDownLeft },
+  { id: 'settings', label: 'الإعدادات', icon: Settings2 },
+]
+
+const EMPTY_DATA: ViewData = { rows: [], events: [], queued: [] }
+
+function rowMap(rows: MirrorRow[], entity: Entity): Record<string, unknown>[] {
+  return rows.filter((item) => item.entity === entity).map((item) => item.row)
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+function tracksStock(product: Record<string, unknown>): boolean {
+  return product.track_stock === undefined || Boolean(product.track_stock)
+}
+
+function formatNumber(value: number, fractionDigits = 2): string {
+  return new Intl.NumberFormat('en-US', { maximumFractionDigits: fractionDigits }).format(value)
+}
+
+function formatMoney(value: number): string {
+  return `${formatNumber(value)} ج.م`
+}
+
+function formatTime(value: string | null | undefined): string {
+  if (!value) return '—'
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return value
+  return new Intl.DateTimeFormat('ar-EG-u-nu-latn', {
+    hour: '2-digit',
+    minute: '2-digit',
+    day: 'numeric',
+    month: 'short',
+  }).format(parsed)
+}
+
+function isToday(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const today = new Date()
+  const candidate = new Date(value)
+  return !Number.isNaN(candidate.getTime())
+    && candidate.getFullYear() === today.getFullYear()
+    && candidate.getMonth() === today.getMonth()
+    && candidate.getDate() === today.getDate()
+}
+
+function isOpenSession(row: Record<string, unknown>): boolean {
+  return row.status === 'running' || row.status === 'paused' || row.status === 'open'
+}
+
+function elapsedSeconds(row: Record<string, unknown>, now = Date.now()): number {
+  const accumulated = Math.max(0, asNumber(row.accumulated_seconds))
+  if (row.status === 'paused') return accumulated
+  const started = Date.parse(String(row.resumed_at || row.started_at || ''))
+  if (!Number.isFinite(started)) return accumulated
+  return accumulated + Math.max(0, Math.floor((now - started) / 1000))
+}
+
+function currentCharge(row: Record<string, unknown>): number {
+  if (row.booking_type === 'fixed') return asNumber(row.fixed_charge)
+  return asNumber(row.hourly_rate) * elapsedSeconds(row) / 3600
+}
+
+function elapsedLabel(seconds: number): string {
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  return `${formatNumber(hours, 0)}:${String(minutes).padStart(2, '0')}`
+}
+
+function entityRows(data: ViewData, entity: Entity): Record<string, unknown>[] {
+  return rowMap(data.rows, entity)
+}
+
+function activeTabs(data: ViewData): Record<string, unknown>[] {
+  return entityRows(data, 'device_tabs').filter((row) => row.status === 'open')
+}
+
+function tabItems(data: ViewData, tabId: unknown): Record<string, unknown>[] {
+  return entityRows(data, 'device_tab_items').filter(
+    (row) => String(row.tab_id) === String(tabId),
+  )
+}
+
+function orderTotal(data: ViewData, tabId: unknown): number {
+  return tabItems(data, tabId).reduce((sum, item) => sum + asNumber(item.line_total), 0)
+}
+
+function branchLabel(identity: Identity | null): string {
+  if (!identity?.branch_id) return 'غير مربوط'
+  return identity.branch_name || identity.branch_id.slice(0, 8)
+}
+
+function normalizeDeviceName(row: Record<string, unknown>): string {
+  return String(row.device_name_snapshot || row.device_name || row.device_id || 'جهاز')
+}
+
+function deviceChoices(data: ViewData): { id: string; name: string; rate: number }[] {
+  const choices = new Map<string, { id: string; name: string; rate: number }>()
+  for (const row of [...entityRows(data, 'sessions'), ...entityRows(data, 'device_tabs')]) {
+    if (row.device_id === null || row.device_id === undefined) continue
+    const id = String(row.device_id)
+    if (!choices.has(id)) {
+      choices.set(id, {
+        id,
+        name: normalizeDeviceName(row),
+        rate: asNumber(row.hourly_rate),
+      })
+    }
+  }
+  return [...choices.values()]
+}
+
+function productChoices(data: ViewData): Record<string, unknown>[] {
+  return entityRows(data, 'products')
+    .filter((row) => row.is_active === undefined || Boolean(row.is_active))
+    .sort((left, right) => String(left.name ?? '').localeCompare(String(right.name ?? ''), 'ar'))
+}
+
+function todayTotals(data: ViewData) {
+  const sales = entityRows(data, 'sales').filter((row) => isToday(row.created_at))
+  const expenses = entityRows(data, 'cash_movements')
+    .filter((row) => row.kind === 'out' && isToday(row.created_at))
+  const sessions = entityRows(data, 'sessions')
+  const openSessions = sessions.filter(isOpenSession)
+  const orders = activeTabs(data)
+  return {
+    sessions: openSessions.length,
+    sessionsToday: sessions.filter((row) => isToday(row.started_at)).length,
+    orders: orders.length,
+    sales: sales.reduce((sum, row) => sum + asNumber(row.total), 0),
+    expenses: expenses.reduce((sum, row) => sum + asNumber(row.amount), 0),
+  }
+}
+
+function friendlyError(error: unknown): string {
+  const message = explainCloudError(error)
+  if (/failed to fetch|network|offline/i.test(message)) return 'لا يوجد اتصال الآن. بياناتك محفوظة على الهاتف.'
+  return message
+}
+
+function normalizeRole(role: string): string {
+  const roles: Record<string, string> = {
+    owner: 'المالك',
+    admin: 'مدير',
+    manager: 'مدير',
+    cashier: 'كاشير',
+    staff: 'موظف',
+  }
+  return roles[role.toLowerCase()] ?? role
+}
+
+export default function App() {
+  const [identity, setIdentity] = useState<Identity | null>(null)
+  const [data, setData] = useState<ViewData>(EMPTY_DATA)
+  const [summary, setSummary] = useState<SyncSummary | null>(null)
+  const [tab, setTab] = useState<Tab>('home')
+  const [dialog, setDialog] = useState<Dialog>(null)
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [online, setOnline] = useState(navigator.onLine)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [activationCode, setActivationCode] = useState('')
+  const [fontScale, setFontScale] = useState(1)
+  const [darkMode, setDarkMode] = useState(true)
+  const [connectionText, setConnectionText] = useState('لم تتم المزامنة بعد')
+
+  const reload = useCallback(async () => {
+    const [rows, events, queued, syncSummary] = await Promise.all([
+      getMirrorRows(),
+      getLocalEvents(),
+      getQueuedOperations(),
+      readSyncSummary(),
+    ])
+    setData({ rows, events, queued })
+    if (syncSummary) setSummary(syncSummary)
+    const savedScale = await getMeta<number>('font_scale')
+    if (savedScale) setFontScale(savedScale)
+    const savedDark = await getMeta<boolean>('dark_mode')
+    if (savedDark !== null) setDarkMode(savedDark)
+  }, [])
+
+  const performSync = useCallback(async (connectionTest = false) => {
+    if (!navigator.onLine) {
+      setConnectionText('غير متصل — محفوظ محليًا')
+      return
+    }
+    if (!(await getIdentity())) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = connectionTest ? await testConnection() : await runSync()
+      setSummary(result)
+      const failureMessage = result.error ? friendlyError(result.error) : 'تعذر إكمال المزامنة.'
+      setConnectionText(result.ok
+        ? `الاتصال بالسحابة تمام — ${result.pushed} push، ${result.pulled} pull`
+        : failureMessage)
+      if (result.ok) setNotice(connectionTest ? 'الاتصال بالسحابة تمام.' : '')
+      else if (/لا يوجد اتصال/.test(failureMessage)) setError('')
+      else setError(failureMessage)
+    } catch (syncError) {
+      const message = friendlyError(syncError)
+      setConnectionText(message)
+      if (/لا يوجد اتصال/.test(message)) setError('')
+      else setError(message)
+    } finally {
+      setBusy(false)
+      await reload()
+    }
+  }, [reload])
+
+  useEffect(() => {
+    let active = true
+    void (async () => {
+      try {
+        await openLocalDatabase()
+        const [savedIdentity, storedSummary] = await Promise.all([getIdentity(), readSyncSummary()])
+        if (!active) return
+        setIdentity(savedIdentity)
+        if (storedSummary) {
+          setSummary(storedSummary)
+          setConnectionText(storedSummary.error || (storedSummary.ok ? 'متصل' : 'لم تتم المزامنة بعد'))
+        }
+        await reload()
+        if (savedIdentity && navigator.onLine) void performSync()
+      } catch (loadError) {
+        if (active) setError(`تعذر فتح التخزين المحلي: ${friendlyError(loadError)}`)
+      } finally {
+        if (active) setLoading(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [performSync, reload])
+
+  useEffect(() => {
+    const onlineHandler = () => {
+      setOnline(true)
+      void performSync()
+    }
+    const offlineHandler = () => {
+      setOnline(false)
+      setConnectionText('غير متصل — محفوظ محليًا')
+    }
+    window.addEventListener('online', onlineHandler)
+    window.addEventListener('offline', offlineHandler)
+    const timer = window.setInterval(() => {
+      if (navigator.onLine) void performSync()
+    }, 30_000)
+    return () => {
+      window.removeEventListener('online', onlineHandler)
+      window.removeEventListener('offline', offlineHandler)
+      window.clearInterval(timer)
+    }
+  }, [performSync])
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = darkMode ? 'dark' : 'light'
+    document.documentElement.style.setProperty('--font-scale', String(fontScale))
+  }, [darkMode, fontScale])
+
+  const totals = useMemo(() => todayTotals(data), [data])
+  const pendingCount = summary?.pending ?? data.queued.length
+  const connected = online && Boolean(summary?.ok)
+
+  async function submitActivation(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const linked = await activateDevice(activationCode)
+      setIdentity(linked)
+      setActivationCode('')
+      setNotice(`تم ربط الجهاز بفرع ${branchLabel(linked)}.`)
+      await reload()
+      if (navigator.onLine) void performSync()
+    } catch (activationError) {
+      setError(friendlyError(activationError))
+    } finally {
+      setBusy(false)
+      setLoading(false)
+    }
+  }
+
+  async function finishLocalOperation(operation: QueuedOperation, message: string) {
+    try {
+      await enqueueOperation(operation)
+      await reload()
+      setNotice(message)
+      setError('')
+      setDialog(null)
+      if (navigator.onLine && operation.ready) void performSync()
+    } catch (operationError) {
+      setError(`تعذر حفظ العملية محليًا: ${friendlyError(operationError)}`)
+    }
+  }
+
+  async function createSession(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const deviceIdText = String(form.get('device_id') ?? '').trim()
+    const deviceId = Number(deviceIdText)
+    const deviceName = String(form.get('device_name') ?? '').trim()
+    const rate = Number(form.get('hourly_rate'))
+    const customer = String(form.get('customer_name') ?? '').trim()
+    if (!Number.isInteger(deviceId) || !deviceName || !Number.isFinite(rate) || rate <= 0) {
+      setError('اكتب رقم الجهاز واسمه وسعر ساعة صحيحًا.')
+      return
+    }
+    const sessionId = temporaryId()
+    const tabId = temporaryId()
+    const startedAt = offsetIso()
+    const session = sessionSnapshot({
+      id: sessionId,
+      device_id: deviceId,
+      hourly_rate: rate,
+      started_at: startedAt,
+      customer_name: customer,
+      device_name_snapshot: deviceName,
+    })
+    const deviceTab = deviceTabSnapshot({
+      id: tabId,
+      device_id: deviceId,
+      session_id: sessionId,
+      opened_at: startedAt,
+      device_name_snapshot: deviceName,
+    })
+    const operation = createOperation('session_open', {
+      device_id: deviceId,
+      device_name_snapshot: deviceName,
+      session_id: sessionId,
+    }, [
+      rowChange('sessions', session, 'insert'),
+      rowChange('device_tabs', deviceTab, 'insert'),
+    ])
+    await finishLocalOperation(operation, 'تم فتح الجلسة وحفظها على الهاتف.')
+  }
+
+  async function closeSession(session: Record<string, unknown>) {
+    const now = new Date()
+    const endedAt = offsetIso(now)
+    const charge = Math.round(currentCharge(session) * 100) / 100
+    const updatedSession = { ...session, status: 'ended', ended_at: endedAt, charge, resumed_at: null }
+    const changes = [rowChange('sessions', updatedSession, 'update')]
+    const tabRow = entityRows(data, 'device_tabs').find(
+      (row) => String(row.session_id) === String(session.id) && row.status === 'open',
+    )
+    if (tabRow) {
+      changes.push(rowChange('device_tabs', {
+        ...tabRow,
+        status: 'closed',
+        closed_at: endedAt,
+      }, 'update'))
+    }
+    const operation = createOperation('session_close', {
+      session_id: session.id,
+      charge,
+    }, changes)
+    await finishLocalOperation(operation, `تم إغلاق الجلسة. التكلفة ${formatMoney(charge)}.`)
+  }
+
+  async function createOrder(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const tabId = String(form.get('tab_id') ?? '')
+    const productIdText = String(form.get('product_id') ?? '')
+    const quantity = Math.floor(Number(form.get('quantity')))
+    const typedName = String(form.get('product_name') ?? '').trim()
+    const typedPrice = Number(form.get('unit_price'))
+    const tab = activeTabs(data).find((row) => String(row.id) === tabId)
+    if (!tab || quantity < 1) {
+      setError('اختر جلسة مفتوحة واكتب كمية صحيحة.')
+      return
+    }
+    const product = productChoices(data).find((row) => String(row.id) === productIdText)
+    const productName = product ? String(product.name) : typedName
+    const price = product ? asNumber(product.selling_price) : typedPrice
+    if (!productName || !Number.isFinite(price) || price < 0) {
+      setError('اختر منتجًا أو اكتب اسمه وسعره.')
+      return
+    }
+    if (product && tracksStock(product) && asNumber(product.quantity) < quantity) {
+      setError('الكمية المطلوبة أكبر من المخزون الظاهر في المزامنة.')
+      return
+    }
+    const item = deviceTabItemSnapshot({
+      id: temporaryId(),
+      tab_id: asNumber(tab.id),
+      product_id: product ? asNumber(product.id) : temporaryId(),
+      product_name: productName,
+      quantity,
+      unit_price: price,
+      cost_price: product ? asNumber(product.purchase_price) : 0,
+    })
+    const changes = [rowChange('device_tab_items', item, 'insert')]
+    if (product && tracksStock(product)) {
+      changes.push(rowChange('products', productQuantitySnapshot(
+        product,
+        asNumber(product.quantity) - quantity,
+      ), 'update'))
+    }
+    const operation = createOperation('order_add', {
+      tab_id: tab.id,
+      item_id: item.id,
+      product_name: productName,
+      quantity,
+      total: item.line_total,
+    }, changes)
+    await finishLocalOperation(operation, 'تمت إضافة الطلب.')
+  }
+
+  async function changeItemQuantity(item: Record<string, unknown>, delta: number) {
+    const oldQuantity = asNumber(item.quantity)
+    const nextQuantity = oldQuantity + delta
+    if (nextQuantity < 0) return
+    const product = productChoices(data).find(
+      (row) => String(row.id) === String(item.product_id),
+    )
+    if (product && tracksStock(product) && delta > 0 && asNumber(product.quantity) < delta) {
+      setError('لا توجد كمية كافية في المخزون.')
+      return
+    }
+    const changes = []
+    if (nextQuantity === 0) {
+      changes.push(rowChange('device_tab_items', item, 'delete'))
+    } else {
+      changes.push(rowChange('device_tab_items', {
+        ...item,
+        quantity: nextQuantity,
+        line_total: Math.round(asNumber(item.unit_price) * nextQuantity * 100) / 100,
+      }, 'update'))
+    }
+    if (product && tracksStock(product)) {
+      changes.push(rowChange('products', productQuantitySnapshot(
+        product,
+        asNumber(product.quantity) - delta,
+      ), 'update'))
+    }
+    const operation = createOperation('order_update', {
+      item_id: item.id,
+      quantity: nextQuantity,
+    }, changes)
+    await finishLocalOperation(operation, 'تم تحديث الطلب.')
+  }
+
+  async function cancelOrder(tabId: unknown) {
+    const items = tabItems(data, tabId)
+    const changes = []
+    const restoredQuantities = new Map<string, number>()
+    for (const item of items) {
+      changes.push(rowChange('device_tab_items', item, 'delete'))
+      const productId = String(item.product_id)
+      const product = productChoices(data).find((row) => String(row.id) === productId)
+      if (product && tracksStock(product)) {
+        restoredQuantities.set(
+          productId,
+          (restoredQuantities.get(productId) ?? 0) + asNumber(item.quantity),
+        )
+      }
+    }
+    for (const [productId, quantity] of restoredQuantities) {
+      const product = productChoices(data).find((row) => String(row.id) === productId)
+      if (product) {
+        changes.push(rowChange('products', productQuantitySnapshot(
+          product,
+          asNumber(product.quantity) + quantity,
+        ), 'update'))
+      }
+    }
+    if (!changes.length) {
+      setNotice('لا توجد عناصر لإلغائها.')
+      return
+    }
+    const operation = createOperation('order_cancel', { tab_id: tabId }, changes)
+    await finishLocalOperation(operation, 'تم إلغاء عناصر الطلب وإرجاع المخزون المحلي.')
+  }
+
+  async function saveFinancialAction(
+    kind: 'payment' | 'expense_add',
+    event: FormEvent<HTMLFormElement>,
+  ) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const amount = Number(form.get('amount'))
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError('اكتب مبلغًا أكبر من صفر.')
+      return
+    }
+    const payload: Record<string, unknown> = {
+      amount,
+      note: String(form.get('note') ?? '').trim(),
+      payment_method: String(form.get('payment_method') ?? ''),
+      target_type: String(form.get('target_type') ?? 'session'),
+      target_id: String(form.get('target_id') ?? ''),
+    }
+    const operation = buildFinancialOperation(kind, payload, data.rows, identity)
+    const message = operation.ready
+      ? (kind === 'payment' ? 'تم حفظ التحصيل وسيُرسل للسحابة.' : 'تم حفظ المصروف وسيُرسل للسحابة.')
+      : `حُفظ محليًا كعملية منتظرة: ${operation.blocked_reason ?? 'بانتظار بيانات الوردية.'}`
+    await finishLocalOperation(operation, message)
+  }
+
+  async function retryOperation(operation: QueuedOperation) {
+    setBusy(true)
+    setError('')
+    try {
+      const rebuilt = rebuildFinancialOperation(operation, data.rows, identity)
+      const prepared = operation.kind === 'payment' || operation.kind === 'expense_add'
+        ? rebuilt
+        : { ...operation, last_error: undefined }
+      if (prepared.ready) {
+        await updateQueuedOperation(prepared)
+        setNotice('تم تجهيز العملية وسيُرسل الآن.')
+        await reload()
+        void performSync()
+      } else {
+        await updateQueuedOperation(prepared)
+        setError(prepared.blocked_reason ?? 'العملية لا تزال بانتظار بيانات الوردية.')
+        await reload()
+        setBusy(false)
+      }
+    } catch (retryError) {
+      setError(`تعذرت إعادة المحاولة: ${friendlyError(retryError)}`)
+      setBusy(false)
+    }
+  }
+
+  async function updateDisplay(key: 'font_scale' | 'dark_mode', value: number | boolean) {
+    await saveSyncMetrics({ [key]: value })
+    if (key === 'font_scale') setFontScale(Number(value))
+    else setDarkMode(Boolean(value))
+  }
+
+  if (loading) {
+    return <main className="loading-screen" aria-live="polite">
+      <img src="/logo.svg" alt="" className="loading-logo" />
+      <span className="spinner" />
+      <p>جارٍ تجهيز WE Gaming…</p>
+    </main>
+  }
+
+  if (!identity) {
+    return (
+      <main className="login-screen">
+        <section className="login-card">
+          <img src="/logo.svg" className="brand-logo login-logo" alt="شعار WE Gaming" />
+          <p className="eyebrow">إدارة مراكز الألعاب</p>
+          <h1>WE Gaming</h1>
+          <p className="muted login-copy">اربط جهازك بكود الفرع للبدء. يمكنك فتح التطبيق دون إنترنت بعد الربط.</p>
+          <form onSubmit={submitActivation} className="stack-form">
+            <label htmlFor="activation-code">كود التفعيل</label>
+            <input
+              id="activation-code"
+              name="activation_code"
+              value={activationCode}
+              onChange={(event) => setActivationCode(event.target.value)}
+              autoComplete="off"
+              required
+              dir="ltr"
+              placeholder="XXXX-XXXX"
+            />
+            <button type="submit" className="primary-button full-button" disabled={busy || !supabaseReady()}>
+              {busy ? <><span className="mini-spinner" /> جارٍ الربط</> : 'ربط'}
+            </button>
+          </form>
+          {!supabaseReady() && <p className="inline-error">إعدادات Supabase غير موجودة. راجع ملف .env.local.</p>}
+          {error && <p className="inline-error" role="alert">{error}</p>}
+          {notice && <p className="inline-success" role="status">{notice}</p>}
+          <p className="developer-credit">Developed by Hossam Eldenary</p>
+        </section>
+      </main>
+    )
+  }
+
+  return (
+    <main className="app-shell">
+      <header className="topbar">
+        <div className="brand-lockup">
+          <img src="/logo.svg" className="brand-logo" alt="" />
+          <div>
+            <strong>WE Gaming</strong>
+            <span>{branchLabel(identity)}</span>
+          </div>
+        </div>
+        <div className={`connection-pill ${connected ? 'is-online' : 'is-offline'}`}>
+          <span className="status-dot" />
+          <span>{connected ? 'متصل' : 'غير متصل'}</span>
+        </div>
+      </header>
+
+      <section className="page-content">
+        {error && <div className="notice notice-error" role="alert">{error}<button onClick={() => setError('')} aria-label="إغلاق"><X size={16} /></button></div>}
+        {notice && <div className="notice notice-success" role="status">{notice}<button onClick={() => setNotice('')} aria-label="إغلاق"><X size={16} /></button></div>}
+        {tab === 'home' && (
+          <HomeScreen
+            data={data}
+            totals={totals}
+            summary={summary}
+            connected={connected}
+            connectionText={connectionText}
+            pendingCount={pendingCount}
+            busy={busy}
+            onSync={() => void performSync()}
+            onOpen={setDialog}
+          />
+        )}
+        {tab === 'sessions' && (
+          <SessionsScreen data={data} onOpen={() => setDialog('session')} onClose={(row) => void closeSession(row)} />
+        )}
+        {tab === 'orders' && (
+          <OrdersScreen
+            data={data}
+            onAdd={() => setDialog('order')}
+            onCancel={(id) => void cancelOrder(id)}
+            onChange={(item, delta) => void changeItemQuantity(item, delta)}
+          />
+        )}
+        {tab === 'inventory' && <InventoryScreen data={data} />}
+        {tab === 'reports' && <ReportsScreen data={data} totals={totals} />}
+        {tab === 'settings' && (
+          <SettingsScreen
+            identity={identity}
+            summary={summary}
+            pendingCount={pendingCount}
+            busy={busy}
+            connectionText={connectionText}
+            fontScale={fontScale}
+            darkMode={darkMode}
+            onSync={() => void performSync()}
+            onTest={() => void performSync(true)}
+            onFontScale={(value) => void updateDisplay('font_scale', value)}
+            onDarkMode={(value) => void updateDisplay('dark_mode', value)}
+            onOpenQueue={() => setDialog('queue')}
+          />
+        )}
+      </section>
+
+      <nav className="bottom-nav" aria-label="التنقل الرئيسي">
+        {TABS.map(({ id, label, icon: Icon }) => (
+          <button key={id} className={`nav-item ${tab === id ? 'selected' : ''}`} onClick={() => setTab(id)}>
+            <Icon size={20} strokeWidth={tab === id ? 2.5 : 1.8} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {dialog && (
+        <DialogShell title={dialogTitle(dialog)} onClose={() => setDialog(null)}>
+          {dialog === 'session' && (
+            <SessionForm data={data} onSubmit={(event) => void createSession(event)} />
+          )}
+          {dialog === 'order' && (
+            <OrderForm data={data} onSubmit={(event) => void createOrder(event)} />
+          )}
+          {dialog === 'payment' && (
+            <FinancialForm
+              mode="payment"
+              data={data}
+              onSubmit={(event) => void saveFinancialAction('payment', event)}
+            />
+          )}
+          {dialog === 'expense' && (
+            <FinancialForm
+              mode="expense"
+              data={data}
+              onSubmit={(event) => void saveFinancialAction('expense_add', event)}
+            />
+          )}
+          {dialog === 'queue' && (
+            <QueueScreen
+              queued={data.queued}
+              busy={busy}
+              onRetry={(operation) => void retryOperation(operation)}
+              onSync={() => void performSync()}
+            />
+          )}
+        </DialogShell>
+      )}
+    </main>
+  )
+}
+
+function dialogTitle(dialog: Dialog): string {
+  if (dialog === 'session') return 'فتح جلسة'
+  if (dialog === 'order') return 'طلب جديد'
+  if (dialog === 'payment') return 'تحصيل دفعة'
+  if (dialog === 'queue') return 'طابور العمليات'
+  return 'إضافة مصروف'
+}
+
+function PageHeading({ title, subtitle, action }: { title: string; subtitle: string; action?: ReactNode }) {
+  return (
+    <div className="page-heading">
+      <div>
+        <h1>{title}</h1>
+        <p>{subtitle}</p>
+      </div>
+      {action}
+    </div>
+  )
+}
+
+function HomeScreen({
+  data, totals, summary, connected, connectionText, pendingCount, busy, onSync, onOpen,
+}: {
+  data: ViewData
+  totals: ReturnType<typeof todayTotals>
+  summary: SyncSummary | null
+  connected: boolean
+  connectionText: string
+  pendingCount: number
+  busy: boolean
+  onSync: () => void
+  onOpen: (dialog: Dialog) => void
+}) {
+  const lastSync = summary?.last_pull_at || summary?.last_push_at
+  return (
+    <>
+      <PageHeading title="أهلًا بيك" subtitle="ملخص شغلك اليوم" />
+      <section className={`status-card ${connected ? 'status-card-online' : ''}`}>
+        <div className="status-card-top">
+          <div className="status-orb">{connected ? <Wifi size={20} /> : <WifiOff size={20} />}</div>
+          <div className="status-copy">
+            <strong>{connected ? 'متصل' : 'غير متصل'}</strong>
+            <span>{connectionText}</span>
+          </div>
+          <button className="icon-button sync-button" onClick={onSync} disabled={busy} aria-label="مزامنة الآن">
+            <RefreshCw size={18} className={busy ? 'spin' : ''} />
+          </button>
+        </div>
+        <div className="status-card-bottom">
+          <span>آخر مزامنة: {formatTime(lastSync)}</span>
+          <button type="button" className="queue-link" onClick={() => onOpen('queue')}>
+            منتظر: <b>{formatNumber(pendingCount, 0)}</b>
+          </button>
+        </div>
+        {pendingCount > 0 && (
+          <button type="button" className="outline-button full-button queue-open-button" onClick={() => onOpen('queue')}>
+            عرض طابور العمليات والسبب
+          </button>
+        )}
+      </section>
+
+      <div className="section-title-row">
+        <h2>أرقام اليوم</h2>
+        <span className="date-chip">{new Intl.DateTimeFormat('ar-EG-u-nu-latn', { day: 'numeric', month: 'long' }).format(new Date())}</span>
+      </div>
+      <div className="metrics-grid">
+        <MetricCard icon={<Gamepad2 />} label="جلسات مفتوحة" value={formatNumber(totals.sessions, 0)} accent="blue" />
+        <MetricCard icon={<Package />} label="طلبات مفتوحة" value={formatNumber(totals.orders, 0)} accent="cyan" />
+        <MetricCard icon={<ArrowUpRight />} label="إجمالي البيع" value={formatMoney(totals.sales)} accent="green" />
+        <MetricCard icon={<ArrowDownLeft />} label="المصروفات" value={formatMoney(totals.expenses)} accent="orange" />
+        <MetricCard icon={<CircleDollarSign />} label="الصافي" value={formatMoney(totals.sales - totals.expenses)} accent="violet" />
+        <MetricCard icon={<Clock3 />} label="جلسات اليوم" value={formatNumber(totals.sessionsToday, 0)} accent="blue" />
+      </div>
+
+      <div className="section-title-row"><h2>إجراءات سريعة</h2></div>
+      <div className="quick-actions">
+        <QuickAction icon={<Plus />} label="فتح جلسة" onClick={() => onOpen('session')} />
+        <QuickAction icon={<Package />} label="طلب جديد" onClick={() => onOpen('order')} />
+        <QuickAction icon={<CircleDollarSign />} label="تحصيل" onClick={() => onOpen('payment')} />
+        <QuickAction icon={<ArrowDownLeft />} label="مصروف" onClick={() => onOpen('expense')} />
+      </div>
+      {data.events.length > 0 && (
+        <section className="card recent-card">
+          <div className="card-heading"><h2>آخر الحركات</h2><span>{data.events.length}</span></div>
+          {data.events.slice(0, 3).map((event) => <EventLine key={event.id} event={event} />)}
+        </section>
+      )}
+      <FinanceActivity data={data} kind="payment" title="تحصيلات اليوم" />
+      <FinanceActivity data={data} kind="expense_add" title="مصروفات اليوم" />
+    </>
+  )
+}
+
+function MetricCard({ icon, label, value, accent }: {
+  icon: ReactNode; label: string; value: string; accent: string
+}) {
+  return (
+    <article className={`metric-card accent-${accent}`}>
+      <span className="metric-icon">{icon}</span>
+      <span className="metric-label">{label}</span>
+      <strong>{value}</strong>
+    </article>
+  )
+}
+
+function QuickAction({ icon, label, onClick }: { icon: ReactNode; label: string; onClick: () => void }) {
+  return <button className="quick-action" onClick={onClick}><span>{icon}</span>{label}</button>
+}
+
+function SessionsScreen({
+  data, onOpen, onClose,
+}: {
+  data: ViewData
+  onOpen: () => void
+  onClose: (row: Record<string, unknown>) => void
+}) {
+  const sessions = entityRows(data, 'sessions').filter(isOpenSession)
+    .sort((left, right) => String(right.started_at ?? '').localeCompare(String(left.started_at ?? '')))
+  return (
+    <>
+      <PageHeading
+        title="الجلسات"
+        subtitle={`${formatNumber(sessions.length, 0)} جلسة مفتوحة`}
+        action={<button className="primary-button compact-button" onClick={onOpen}><Plus size={16} /> جلسة جديدة</button>}
+      />
+      {sessions.length === 0 ? <EmptyState title="مفيش جلسات مفتوحة" text="افتح جلسة جديدة أو اعمل مزامنة لعرض جلسات الكمبيوتر." /> : (
+        <div className="card-list">
+          {sessions.map((session) => (
+            <article className="card session-card" key={String(session.id)}>
+              <div className="item-head">
+                <div className="item-avatar"><Gamepad2 size={20} /></div>
+                <div className="item-main">
+                  <strong>{normalizeDeviceName(session)}</strong>
+                  <span>{session.customer_name ? String(session.customer_name) : 'بدون اسم عميل'}</span>
+                </div>
+                <span className={`state-tag ${session.status === 'paused' ? 'state-paused' : 'state-open'}`}>
+                  {session.status === 'paused' ? 'متوقفة مؤقتًا' : 'مفتوحة'}
+                </span>
+              </div>
+              <div className="session-details">
+                <span><Clock3 size={15} /> {elapsedLabel(elapsedSeconds(session))}</span>
+                <span>بدأت {formatTime(String(session.started_at ?? ''))}</span>
+                <strong>{formatMoney(currentCharge(session))}</strong>
+              </div>
+              <button
+                className="outline-button full-button"
+                onClick={() => {
+                  if (window.confirm(`إغلاق الجلسة بتكلفة ${formatMoney(currentCharge(session))}؟`)) onClose(session)
+                }}
+              >
+                إغلاق الجلسة
+              </button>
+            </article>
+          ))}
+        </div>
+      )}
+    </>
+  )
+}
+
+function OrdersScreen({
+  data, onAdd, onCancel, onChange,
+}: {
+  data: ViewData
+  onAdd: () => void
+  onCancel: (id: unknown) => void
+  onChange: (item: Record<string, unknown>, delta: number) => void
+}) {
+  const tabs = activeTabs(data)
+  return (
+    <>
+      <PageHeading
+        title="الطلبات"
+        subtitle={`${formatNumber(tabs.length, 0)} طلب مفتوح`}
+        action={<button className="primary-button compact-button" onClick={onAdd}><Plus size={16} /> طلب جديد</button>}
+      />
+      {tabs.length === 0 ? <EmptyState title="مفيش طلبات مفتوحة" text="الطلبات بتظهر بعد وجود جلسة أو تاب مفتوح في المزامنة." /> : (
+        <div className="card-list">
+          {tabs.map((tab) => {
+            const items = tabItems(data, tab.id)
+            const total = orderTotal(data, tab.id)
+            return (
+              <article className="card order-card" key={String(tab.id)}>
+                <div className="card-heading">
+                  <div>
+                    <h2>{normalizeDeviceName(tab)}</h2>
+                    <span className="muted">{items.length} عنصر · {formatTime(String(tab.opened_at ?? ''))}</span>
+                  </div>
+                  <strong className="order-total">{formatMoney(total)}</strong>
+                </div>
+                {items.length === 0 ? <p className="empty-inline">لا توجد عناصر في الطلب.</p> : (
+                  <div className="order-items">
+                    {items.map((item) => (
+                      <div className="order-item" key={String(item.id)}>
+                        <div>
+                          <strong>{String(item.product_name ?? 'منتج')}</strong>
+                          <span>{formatMoney(asNumber(item.unit_price))} × {formatNumber(asNumber(item.quantity), 0)}</span>
+                        </div>
+                        <div className="quantity-controls">
+                          <button aria-label="تقليل الكمية" onClick={() => onChange(item, -1)}><Minus size={15} /></button>
+                          <b>{formatNumber(asNumber(item.quantity), 0)}</b>
+                          <button aria-label="زيادة الكمية" onClick={() => onChange(item, 1)}><Plus size={15} /></button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {items.length > 0 && (
+                  <button
+                    className="text-danger-button"
+                    onClick={() => {
+                      if (window.confirm('إلغاء كل عناصر الطلب؟')) onCancel(tab.id)
+                    }}
+                  >
+                    إلغاء الطلب
+                  </button>
+                )}
+              </article>
+            )
+          })}
+        </div>
+      )}
+    </>
+  )
+}
+
+function InventoryScreen({ data }: { data: ViewData }) {
+  const products = [...entityRows(data, 'products')].sort(
+    (left, right) => String(left.name ?? '').localeCompare(String(right.name ?? ''), 'ar'),
+  )
+  const tracked = products.filter(tracksStock)
+  const units = tracked.reduce((sum, row) => sum + asNumber(row.quantity), 0)
+  const stockValue = tracked.reduce(
+    (sum, row) => sum + asNumber(row.quantity) * asNumber(row.purchase_price),
+    0,
+  )
+  const lowStock = tracked.filter((row) => asNumber(row.quantity) <= 3)
+  return (
+    <>
+      <PageHeading title="المخزون" subtitle={`${formatNumber(products.length, 0)} منتج من المزامنة`} />
+      <div className="metrics-grid">
+        <MetricCard icon={<Boxes />} label="عدد المنتجات" value={formatNumber(products.length, 0)} accent="blue" />
+        <MetricCard icon={<Package />} label="وحدات متتبعة" value={formatNumber(units, 0)} accent="cyan" />
+        <MetricCard icon={<CircleDollarSign />} label="قيمة المخزون" value={formatMoney(stockValue)} accent="green" />
+        <MetricCard icon={<Bell />} label="قارب على النفاد" value={formatNumber(lowStock.length, 0)} accent="orange" />
+      </div>
+      {products.length === 0 ? (
+        <EmptyState title="مفيش منتجات" text="المنتجات تظهر هنا بعد المزامنة مع الديسكتوب. لا تُنشأ منتجات من الموبايل." />
+      ) : (
+        <div className="card-list">
+          {products.map((product) => {
+            const quantity = asNumber(product.quantity)
+            const trackedRow = tracksStock(product)
+            const inactive = product.is_active !== undefined && !Boolean(product.is_active)
+            return (
+              <article className="card inventory-card" key={String(product.id)}>
+                <div className="item-head">
+                  <div className="item-avatar"><Boxes size={20} /></div>
+                  <div className="item-main">
+                    <strong>{String(product.name ?? 'منتج')}</strong>
+                    <span>{String(product.category ?? 'أخرى')}{inactive ? ' · غير نشط' : ''}</span>
+                  </div>
+                  <span className={`state-tag ${trackedRow && quantity <= 3 ? 'state-low' : 'state-open'}`}>
+                    {trackedRow ? `${formatNumber(quantity, 0)} متاح` : 'بدون تتبع'}
+                  </span>
+                </div>
+                <div className="inventory-prices">
+                  <span>بيع: <b>{formatMoney(asNumber(product.selling_price))}</b></span>
+                  <span>شراء: <b>{formatMoney(asNumber(product.purchase_price))}</b></span>
+                  {trackedRow && <span>قيمة: <b>{formatMoney(quantity * asNumber(product.purchase_price))}</b></span>}
+                </div>
+              </article>
+            )
+          })}
+        </div>
+      )}
+    </>
+  )
+}
+
+function ReportsScreen({ data, totals }: { data: ViewData; totals: ReturnType<typeof todayTotals> }) {
+  const weekStart = Date.now() - 7 * 24 * 60 * 60 * 1000
+  const inWeek = (value: unknown) => typeof value === 'string' && Date.parse(value) >= weekStart
+  const weekSales = entityRows(data, 'sales').filter((row) => inWeek(row.created_at))
+    .reduce((sum, row) => sum + asNumber(row.total), 0)
+  const weekExpenses = entityRows(data, 'cash_movements').filter(
+    (row) => row.kind === 'out' && inWeek(row.created_at),
+  ).reduce((sum, row) => sum + asNumber(row.amount), 0)
+  const topProducts = new Map<string, number>()
+  for (const item of entityRows(data, 'device_tab_items')) {
+    const name = String(item.product_name ?? 'منتج')
+    topProducts.set(name, (topProducts.get(name) ?? 0) + asNumber(item.quantity))
+  }
+  const orderedProducts = [...topProducts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5)
+  return (
+    <>
+      <PageHeading title="التقارير" subtitle="ملخص من البيانات المحفوظة على هذا الجهاز" />
+      <section className="card report-block">
+        <div className="card-heading"><h2>النهارده</h2><span className="date-chip">اليوم</span></div>
+        <ReportRow label="إجمالي البيع" value={formatMoney(totals.sales)} />
+        <ReportRow label="المصروفات" value={formatMoney(totals.expenses)} />
+        <ReportRow label="الصافي" value={formatMoney(totals.sales - totals.expenses)} strong />
+        <ReportRow label="الجلسات المفتوحة" value={formatNumber(totals.sessions, 0)} />
+        <ReportRow label="الطلبات المفتوحة" value={formatNumber(totals.orders, 0)} />
+      </section>
+      <section className="card report-block">
+        <div className="card-heading"><h2>آخر 7 أيام</h2><span className="date-chip">7 أيام</span></div>
+        <ReportRow label="إجمالي البيع" value={formatMoney(weekSales)} />
+        <ReportRow label="المصروفات" value={formatMoney(weekExpenses)} />
+        <ReportRow label="الصافي" value={formatMoney(weekSales - weekExpenses)} strong />
+        <ReportRow label="الجلسات" value={formatNumber(entityRows(data, 'sessions').filter((row) => inWeek(row.started_at)).length, 0)} />
+      </section>
+      <section className="card report-block">
+        <div className="card-heading"><h2>أكثر المنتجات</h2><Package size={18} /></div>
+        {orderedProducts.length
+          ? orderedProducts.map(([name, count]) => <ReportRow key={name} label={name} value={formatNumber(count, 0)} />)
+          : <p className="muted">لا توجد عناصر منتجات محفوظة حتى الآن.</p>}
+      </section>
+      <p className="report-note">التقرير يعرض ما وصل إلى الهاتف فقط. لا تُعرض بيانات تجريبية عند عدم وجود مزامنة.</p>
+    </>
+  )
+}
+
+function ReportRow({ label, value, strong = false }: { label: string; value: string; strong?: boolean }) {
+  return <div className={`report-row ${strong ? 'report-row-strong' : ''}`}><span>{label}</span><b>{value}</b></div>
+}
+
+function SettingsScreen({
+  identity, summary, pendingCount, busy, connectionText, fontScale, darkMode,
+  onSync, onTest, onFontScale, onDarkMode, onOpenQueue,
+}: {
+  identity: Identity
+  summary: SyncSummary | null
+  pendingCount: number
+  busy: boolean
+  connectionText: string
+  fontScale: number
+  darkMode: boolean
+  onSync: () => void
+  onTest: () => void
+  onFontScale: (value: number) => void
+  onDarkMode: (value: boolean) => void
+  onOpenQueue: () => void
+}) {
+  return (
+    <>
+      <PageHeading title="الإعدادات" subtitle="الحساب والمزامنة والعرض" />
+      <section className="card settings-section">
+        <div className="settings-title"><ShieldCheck size={19} /><h2>الحساب</h2></div>
+        <SettingsRow label="الفرع" value={branchLabel(identity)} />
+        <SettingsRow label="الدور" value={normalizeRole(identity.role)} />
+        <SettingsRow label="رقم الجهاز" value={identity.device_id} dir="ltr" />
+      </section>
+      <section className="card settings-section">
+        <div className="settings-title"><RefreshCw size={19} /><h2>المزامنة</h2></div>
+        <SettingsRow label="الحالة" value={connectionText} />
+        <SettingsRow label="آخر push" value={formatTime(summary?.last_push_at)} />
+        <SettingsRow label="آخر pull" value={`${formatTime(summary?.last_pull_at)} · ${formatNumber(summary?.pulled ?? 0, 0)} عملية`} />
+        <SettingsRow label="المنتظر" value={formatNumber(pendingCount, 0)} />
+        {summary?.warning && <p className="blocked-hint">{summary.warning}</p>}
+        <div className="button-pair">
+          <button className="primary-button full-button" onClick={onSync} disabled={busy}>
+            <RefreshCw size={17} className={busy ? 'spin' : ''} /> مزامنة الآن
+          </button>
+          <button className="outline-button full-button" onClick={onTest} disabled={busy}>
+            <Wifi size={17} /> اختبار الاتصال
+          </button>
+        </div>
+        <button className="outline-button full-button" onClick={onOpenQueue}>
+          طابور العمليات ({formatNumber(pendingCount, 0)})
+        </button>
+        {pendingCount > 0 && <p className="blocked-hint">الدفع والمصروفات لا تُرسل قبل توفر shift_id وuser_id صحيحين من الديسكتوب؛ افتح الطابور لعرض السبب وإعادة المحاولة.</p>}
+      </section>
+      <section className="card settings-section">
+        <div className="settings-title"><Smartphone size={19} /><h2>العرض</h2></div>
+        <SettingsRow
+          label="الوضع الليلي"
+          control={<button className={`toggle ${darkMode ? 'toggle-on' : ''}`} role="switch" aria-checked={darkMode} onClick={() => onDarkMode(!darkMode)}><span /></button>}
+        />
+        <SettingsRow
+          label="حجم الخط"
+          control={<div className="font-control"><button aria-label="تصغير الخط" onClick={() => onFontScale(Math.max(0.9, fontScale - 0.1))}>A−</button><span>{formatNumber(fontScale, 1)}×</span><button aria-label="تكبير الخط" onClick={() => onFontScale(Math.min(1.2, fontScale + 0.1))}>A+</button></div>}
+        />
+      </section>
+      <section className="card settings-section">
+        <div className="settings-title"><Bell size={19} /><h2>عن التطبيق</h2></div>
+        <SettingsRow label="الإصدار" value="2.5.4 beta" />
+        <SettingsRow label="المطوّر" value="Hossam Eldenary" />
+      </section>
+    </>
+  )
+}
+
+function SettingsRow({
+  label, value, control, dir,
+}: { label: string; value?: string; control?: ReactNode; dir?: 'ltr' | 'rtl' }) {
+  return (
+    <div className="settings-row">
+      <span>{label}</span>
+      {control ?? <b dir={dir}>{value}</b>}
+    </div>
+  )
+}
+
+function SessionForm({ data, onSubmit }: { data: ViewData; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
+  const knownDevices = deviceChoices(data)
+  return (
+    <form className="stack-form" onSubmit={onSubmit}>
+      {knownDevices.length > 0 && (
+        <label className="field-label">أجهزة ظهرت في المزامنة</label>
+      )}
+      <label htmlFor="device-id">رقم الجهاز</label>
+      <input id="device-id" name="device_id" inputMode="numeric" placeholder="مثال: 4" required />
+      <label htmlFor="device-name">اسم الجهاز</label>
+      <input id="device-name" name="device_name" list="known-devices" placeholder="اكتب الاسم أو اختره" required />
+      <datalist id="known-devices">
+        {knownDevices.map((device) => <option key={device.id} value={device.name}>{device.id}</option>)}
+      </datalist>
+      <label htmlFor="hourly-rate">سعر الساعة</label>
+      <input id="hourly-rate" name="hourly_rate" type="number" min="0.01" step="0.01" required />
+      <label htmlFor="customer-name">اسم العميل <span className="muted">(اختياري)</span></label>
+      <input id="customer-name" name="customer_name" />
+      <p className="form-note">لا تُنشأ قائمة أجهزة جديدة على السحابة؛ أدخل رقم الجهاز كما هو في الديسكتوب.</p>
+      <button className="primary-button full-button" type="submit"><Check size={18} /> فتح الجلسة</button>
+    </form>
+  )
+}
+
+function OrderForm({ data, onSubmit }: { data: ViewData; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
+  const tabs = activeTabs(data)
+  const products = productChoices(data)
+  const [selectedProduct, setSelectedProduct] = useState('')
+  const product = products.find((item) => String(item.id) === selectedProduct)
+  return (
+    <form className="stack-form" onSubmit={onSubmit}>
+      <label htmlFor="order-tab">الجلسة / التاب</label>
+      <select id="order-tab" name="tab_id" required defaultValue="">
+        <option value="" disabled>اختر جلسة مفتوحة</option>
+        {tabs.map((tab) => <option key={String(tab.id)} value={String(tab.id)}>{normalizeDeviceName(tab)}</option>)}
+      </select>
+      <label htmlFor="order-product">المنتج</label>
+      <select
+        id="order-product"
+        name="product_id"
+        value={selectedProduct}
+        onChange={(event) => setSelectedProduct(event.target.value)}
+      >
+        <option value="">منتج يدوي / غير معروف</option>
+        {products.map((item) => (
+          <option key={String(item.id)} value={String(item.id)}>
+            {String(item.name)} — مخزون {formatNumber(asNumber(item.quantity), 0)}
+          </option>
+        ))}
+      </select>
+      {!product && <>
+        <label htmlFor="product-name">اسم المنتج</label>
+        <input id="product-name" name="product_name" required />
+        <label htmlFor="unit-price">سعر الوحدة</label>
+        <input id="unit-price" name="unit_price" type="number" min="0" step="0.01" required />
+      </>}
+      <label htmlFor="product-quantity">الكمية</label>
+      <input id="product-quantity" name="quantity" type="number" min="1" step="1" defaultValue="1" required />
+      {tabs.length === 0 && <p className="inline-error">لا يوجد تاب مفتوح. افتح جلسة أولًا أو زامن جلسة الكمبيوتر.</p>}
+      <p className="form-note">الإجمالي يُحسب من سعر الوحدة × الكمية، ويتحدث عند تعديل الكمية.</p>
+      <button className="primary-button full-button" type="submit" disabled={tabs.length === 0}><Plus size={18} /> إضافة الطلب</button>
+    </form>
+  )
+}
+
+function FinancialForm({
+  mode, data, onSubmit,
+}: {
+  mode: 'payment' | 'expense'
+  data: ViewData
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void
+}) {
+  const sessions = entityRows(data, 'sessions').filter(isOpenSession)
+  const orders = activeTabs(data)
+  const [targetType, setTargetType] = useState<'session' | 'order'>('session')
+  const [paymentMethod, setPaymentMethod] = useState('نقدي')
+  return (
+    <form className="stack-form" onSubmit={onSubmit}>
+      {mode === 'payment' && <>
+        <input type="hidden" name="target_type" value={targetType} />
+        <label htmlFor="payment-target-type">التحصيل على</label>
+        <select id="payment-target-type" value={targetType} onChange={(event) => setTargetType(event.target.value as 'session' | 'order')}>
+          <option value="session">جلسة</option>
+          <option value="order">طلب</option>
+        </select>
+        <label htmlFor="payment-target">اختر {targetType === 'session' ? 'الجلسة' : 'الطلب'}</label>
+        <select id="payment-target" name="target_id" required defaultValue="">
+          <option value="" disabled>اختر</option>
+          {(targetType === 'session' ? sessions : orders).map((row) => (
+            <option key={String(row.id)} value={String(row.id)}>{normalizeDeviceName(row)}</option>
+          ))}
+        </select>
+        <label htmlFor="payment-method">طريقة الدفع</label>
+        <select id="payment-method" name="payment_method" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}>
+          <option>نقدي</option><option>بطاقة</option><option>محفظة إلكترونية</option>
+        </select>
+      </>}
+      {mode === 'expense' && <label htmlFor="expense-note">ملاحظة المصروف</label>}
+      {mode === 'expense' && <input id="expense-note" name="note" required />}
+      <label htmlFor="financial-amount">المبلغ</label>
+      <input id="financial-amount" name="amount" type="number" min="0.01" step="0.01" required />
+      {mode === 'payment' && <label htmlFor="payment-note">ملاحظة <span className="muted">(اختياري)</span></label>}
+      {mode === 'payment' && <input id="payment-note" name="note" />}
+      {mode === 'expense' && <input type="hidden" name="payment_method" value="" />}
+      <p className="form-note warning-note">
+        {mode === 'payment'
+          ? 'التحصيل يُسجَّل دفعة على الجلسة ويُرسل للسحابة ثم للديسكتوب عند توفر الاتصال.'
+          : 'المصروف يُرسل عند توفر shift_id وuser_id من وردية ظهرت في المزامنة؛ وإلا يظهر في الطابور بسببه.'}
+      </p>
+      <button className="primary-button full-button" type="submit"><Check size={18} /> حفظ كعملية منتظرة</button>
+    </form>
+  )
+}
+
+const OPERATION_LABELS: Record<string, string> = {
+  session_open: 'فتح جلسة',
+  session_close: 'إغلاق جلسة',
+  order_add: 'إضافة طلب',
+  order_update: 'تعديل طلب',
+  order_cancel: 'إلغاء طلب',
+  payment: 'تحصيل دفعة',
+  expense_add: 'مصروف',
+}
+
+function operationAmount(operation: QueuedOperation): string | null {
+  const amount = Number(operation.payload.amount)
+  return Number.isFinite(amount) && amount > 0 ? formatMoney(amount) : null
+}
+
+function QueueScreen({
+  queued, busy, onRetry, onSync,
+}: {
+  queued: QueuedOperation[]
+  busy: boolean
+  onRetry: (operation: QueuedOperation) => void
+  onSync: () => void
+}) {
+  const waiting = queued.filter((operation) => !operation.ready)
+  const failed = queued.filter((operation) => operation.ready && Boolean(operation.last_error))
+  const ready = queued.filter((operation) => operation.ready && !operation.last_error)
+  const ordered = [...waiting, ...failed, ...ready]
+  return (
+    <div className="queue-screen">
+      <div className="queue-summary">
+        <span className="queue-chip queue-chip-waiting">منتظر بيانات: {formatNumber(waiting.length, 0)}</span>
+        <span className="queue-chip queue-chip-failed">فاشل: {formatNumber(failed.length, 0)}</span>
+        <span className="queue-chip queue-chip-ready">جاهز: {formatNumber(ready.length, 0)}</span>
+      </div>
+      <p className="form-note">
+        العمليات بتتكتب محليًا أولًا وبتُرسل لوحدها. لو العملية مرفوضة السبب ظاهر تحتها، و«إعادة المحاولة» بتجهّزها من
+        بيانات المزامنة الحالية.
+      </p>
+      <button className="primary-button full-button" onClick={onSync} disabled={busy || !queued.length}>
+        <RefreshCw size={17} className={busy ? 'spin' : ''} /> مزامنة الآن
+      </button>
+      {ordered.length === 0 ? (
+        <EmptyState title="الطابور فاضي" text="كل العمليات وصلت للسحابة." />
+      ) : (
+        <div className="card-list queue-list">
+          {ordered.map((operation) => {
+            const reason = operation.last_error || operation.blocked_reason
+            const state = !operation.ready ? 'waiting' : operation.last_error ? 'failed' : 'ready'
+            const stateLabel = state === 'waiting' ? 'منتظر بيانات' : state === 'failed' ? 'فاشل' : 'جاهز للإرسال'
+            const amount = operationAmount(operation)
+            return (
+              <article className={`card queue-card queue-card-${state}`} key={operation.op_id}>
+                <div className="queue-card-head">
+                  <div>
+                    <strong>{OPERATION_LABELS[operation.kind] ?? operation.kind}</strong>
+                    <span>{formatTime(operation.created_at)}</span>
+                  </div>
+                  <span className={`state-tag queue-state-${state}`}>{stateLabel}</span>
+                </div>
+                {amount && <strong className="queue-amount">{amount}</strong>}
+                {reason && <p className="queue-reason">{reason}</p>}
+                {(state === 'waiting' || state === 'failed') && (
+                  <button
+                    className="outline-button full-button"
+                    onClick={() => onRetry(operation)}
+                    disabled={busy}
+                  >
+                    <RefreshCw size={16} /> إعادة المحاولة
+                  </button>
+                )}
+              </article>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DialogShell({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose()
+    }}>
+      <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div className="modal-heading">
+          <h2 id="modal-title">{title}</h2>
+          <button className="icon-button" onClick={onClose} aria-label="إغلاق"><X size={19} /></button>
+        </div>
+        {children}
+      </section>
+    </div>
+  )
+}
+
+function EventLine({ event }: { event: LocalEvent }) {
+  const title = event.kind === 'payment' ? 'تحصيل' : event.kind === 'expense_add' ? 'مصروف' : event.kind
+  const amount = asNumber(event.payload.amount)
+  return (
+    <div className="event-line">
+      <div><strong>{title}</strong><span>{formatTime(event.created_at)}</span></div>
+      <div className="event-value"><b>{formatMoney(amount)}</b><span>{event.state === 'waiting_context' ? 'منتظر بيانات الوردية' : event.state === 'synced' ? 'تمت المزامنة' : 'منتظر'}</span></div>
+    </div>
+  )
+}
+
+function FinanceActivity({
+  data, kind, title,
+}: { data: ViewData; kind: 'payment' | 'expense_add'; title: string }) {
+  const localEvents = data.events.filter((event) => event.kind === kind && isToday(event.created_at))
+  const remoteRows = kind === 'payment'
+    ? [
+      ...entityRows(data, 'session_deposits').filter((row) => isToday(row.created_at))
+        .map((row) => ({ id: `deposit:${row.id}`, label: 'دفعة جلسة', amount: asNumber(row.amount), created_at: String(row.created_at ?? '') })),
+      ...entityRows(data, 'cash_movements').filter((row) => row.kind !== 'out' && isToday(row.created_at))
+        .map((row) => ({ id: `movement:${row.id}`, label: String(row.reason || 'تحصيل'), amount: asNumber(row.amount), created_at: String(row.created_at ?? '') })),
+      ...entityRows(data, 'sales').filter((row) => isToday(row.created_at))
+        .map((row) => ({ id: `sale:${row.id}`, label: 'فاتورة', amount: asNumber(row.paid_amount), created_at: String(row.created_at ?? '') })),
+    ]
+    : entityRows(data, 'cash_movements').filter((row) => row.kind === 'out' && isToday(row.created_at))
+      .map((row) => ({ id: `expense:${row.id}`, label: String(row.reason || 'مصروف'), amount: asNumber(row.amount), created_at: String(row.created_at ?? '') }))
+  const hasEntries = localEvents.length > 0 || remoteRows.length > 0
+  return (
+    <section className="card recent-card">
+      <div className="card-heading"><h2>{title}</h2><span>{localEvents.length + remoteRows.length}</span></div>
+      {!hasEntries && <p className="empty-inline">لا توجد حركات مسجلة اليوم.</p>}
+      {remoteRows.slice(0, 4).map((row) => (
+        <div className="event-line" key={row.id}>
+          <div><strong>{row.label}</strong><span>{formatTime(row.created_at)}</span></div>
+          <div className="event-value"><b>{formatMoney(row.amount)}</b><span>من المزامنة</span></div>
+        </div>
+      ))}
+      {localEvents.slice(0, 4).map((event) => <EventLine key={event.id} event={event} />)}
+    </section>
+  )
+}
+
+function EmptyState({ title, text }: { title: string; text: string }) {
+  return <section className="empty-state"><span><Package size={24} /></span><strong>{title}</strong><p>{text}</p></section>
+}

@@ -1,0 +1,19 @@
+{
+  "name": "WE Gaming",
+  "short_name": "WE Gaming",
+  "lang": "ar",
+  "dir": "rtl",
+  "display": "standalone",
+  "start_url": "./",
+  "scope": "./",
+  "theme_color": "#04060e",
+  "background_color": "#04060e",
+  "icons": [
+    {
+      "src": "./logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
