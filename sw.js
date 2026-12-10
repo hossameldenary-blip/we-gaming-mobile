@@ -6,7 +6,8 @@ const APP_SHELL = [SCOPE_URL, INDEX_URL, new URL('manifest.webmanifest', SCOPE_U
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL))
+      // reload عشان قشرة التطبيق تتحفظ من الشبكة مش من كاش المتصفح.
+      .then((cache) => cache.addAll(APP_SHELL.map((url) => new Request(url, { cache: 'reload' }))))
       .then(() => self.skipWaiting()),
   )
 })
