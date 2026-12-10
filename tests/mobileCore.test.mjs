@@ -10,6 +10,39 @@ import {
 import {
   deviceTabItemSnapshot, deviceTabSnapshot, productQuantitySnapshot, sessionSnapshot,
 } from '../src/snapshotFactory.ts'
+import { SUPPORTED_ENTITIES, isSupportedEntity } from '../src/entities.ts'
+
+test('accepts the cafe tables that the desktop already journals', () => {
+  assert.equal(isSupportedEntity('table_tabs'), true)
+  assert.equal(isSupportedEntity('table_tab_items'), true)
+  assert.equal(isSupportedEntity('devices'), false)
+  assert.equal(SUPPORTED_ENTITIES.size, 9)
+})
+
+test('stores pulled cafe tab operations in the mirror', async () => {
+  await applyPulledOperations([{
+    op_id: 'remote-cafe-tab',
+    seq: 40,
+    kind: 'cafe_tab_open',
+    payload: {},
+    status: 'applied',
+    created_at: '2026-12-10T20:07:48+02:00',
+    changes: [{
+      position: 0,
+      entity: 'table_tabs',
+      entity_id: '3',
+      action: 'insert',
+      snapshot: {
+        id: 3, table_id: 1, opened_at: '2026-12-10T20:07:48',
+        closed_at: null, status: 'open', sale_id: null,
+      },
+    }],
+  }], 'branch-cafe', 40)
+
+  const rows = await getMirrorRows('table_tabs')
+  assert.equal(rows.find((row) => row.entity_id === '3')?.seq, 40)
+  assert.equal(rows.find((row) => row.entity_id === '3')?.row.table_id, 1)
+})
 
 test('creates an operation with an offset timestamp and a complete row-change envelope', () => {
   const operation = createOperation('session_open', { device_id: 7 }, [

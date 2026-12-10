@@ -3,6 +3,8 @@ export type Entity =
   | 'sales'
   | 'device_tabs'
   | 'device_tab_items'
+  | 'table_tabs'
+  | 'table_tab_items'
   | 'session_deposits'
   | 'products'
   | 'cash_movements'

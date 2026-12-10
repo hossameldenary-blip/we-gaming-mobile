@@ -4,6 +4,7 @@ import {
   setOperationError,
 } from './localDb'
 import { assignCloudSequence, isSequenceConflict, pushableOperations } from './operationFactory'
+import { isSupportedEntity } from './entities'
 import { callRpc, cloudBaseUrl, explainCloudError, requestSession, supabase } from './supabase'
 import type { CloudOperation, Identity, SyncSummary } from './types'
 
@@ -111,11 +112,6 @@ async function pushReadyOperations(identity: Identity): Promise<number> {
   return acceptedCount
 }
 
-const SUPPORTED_ENTITIES = new Set([
-  'sessions', 'sales', 'device_tabs', 'device_tab_items', 'session_deposits',
-  'products', 'cash_movements',
-])
-
 function parseChanges(value: unknown): {
   changes: CloudOperation['changes']
   skippedEntities: string[]
@@ -142,7 +138,7 @@ function parseChanges(value: unknown): {
     if (!entity || !entityId || !['insert', 'update', 'delete'].includes(action)) {
       throw new Error(`change رقم ${index + 1} ناقص البيانات.`)
     }
-    if (!SUPPORTED_ENTITIES.has(entity)) {
+    if (!isSupportedEntity(entity)) {
       skippedEntities.push(entity)
       return []
     }
