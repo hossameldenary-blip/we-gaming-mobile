@@ -1,4 +1,4 @@
-const CACHE_NAME = 'we-gaming-mobile-shell-v6'
+const CACHE_NAME = 'we-gaming-mobile-shell-v7'
 const SCOPE_URL = self.registration.scope
 const INDEX_URL = new URL('index.html', SCOPE_URL).href
 const APP_SHELL = [SCOPE_URL, INDEX_URL, new URL('manifest.webmanifest', SCOPE_URL).href, new URL('logo.svg', SCOPE_URL).href]
