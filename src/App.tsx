@@ -566,11 +566,33 @@ export default function App() {
   }
 
   if (loading) {
-    return <main className="loading-screen" aria-live="polite">
-      <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" className="loading-logo" />
-      <span className="spinner" />
-      <p>جارٍ تجهيز WE Gaming…</p>
-    </main>
+    return (
+      <main className="splash-screen" aria-live="polite">
+        <div className="splash-scene">
+          <span className="splash-shape splash-square splash-square-a" aria-hidden="true" />
+          <span className="splash-shape splash-square splash-square-b" aria-hidden="true" />
+          <span className="splash-shape splash-square splash-square-c" aria-hidden="true" />
+          <span className="splash-shape splash-circle splash-circle-a" aria-hidden="true" />
+          <span className="splash-shape splash-circle splash-circle-b" aria-hidden="true" />
+          <span className="splash-shape splash-circle splash-circle-c" aria-hidden="true" />
+          <svg className="splash-shape splash-triangle splash-triangle-a" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 3 L20 12 L4 21 Z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+          </svg>
+          <svg className="splash-shape splash-triangle splash-triangle-b" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 3 L20 12 L4 21 Z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+          </svg>
+          <svg className="splash-controller" viewBox="90 230 844 540" role="presentation" aria-hidden="true">
+            <path d="M 250 330 C 218 390 176 450 156 500 C 136 550 121 592 121 640 C 121 708 150 746 196 746 C 238 746 272 706 296 664 C 318 632 344 620 372 620 L 652 620 C 680 620 706 632 728 664 C 752 706 786 746 828 746 C 874 746 903 708 903 640 C 903 592 888 550 868 500 C 848 450 806 390 774 330 C 780 292 762 262 736 262 L 652 262 C 626 262 616 284 614 306 L 410 306 C 408 284 398 262 372 262 L 288 262 C 262 262 244 292 250 330 Z" />
+          </svg>
+          <span className="splash-line" aria-hidden="true"><span /><span /><span /></span>
+          <div className="splash-copy">
+            <h1 className="splash-title">WE Gaming</h1>
+            <p className="splash-subtitle" dir="rtl">نظام إدارة الكافيه والصالات</p>
+          </div>
+        </div>
+        <span className="sr-only">جارٍ تجهيز WE Gaming…</span>
+      </main>
+    )
   }
 
   if (!identity) {
